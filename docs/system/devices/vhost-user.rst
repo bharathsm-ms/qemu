@@ -62,6 +62,35 @@ platform details for what sort of virtio bus to use.
 The referenced *daemons* are not exhaustive, any conforming backend
 implementing the device and using the vhost-user protocol should work.
 
+virtio-fs notification queue
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``vhost-user-fs-pci,x-notification=on`` offers the experimental
+``VIRTIO_FS_F_NOTIFICATION`` feature. This requires a backend that offers
+the feature, reports enough queues via ``VHOST_USER_PROTOCOL_F_MQ``, and
+uses 32-byte notification buffers. For example, with the notification-capable
+Rust daemon started with ``--deferred-posix-locks``, add these options to an
+x86 guest command line::
+
+  -m 1G -object memory-backend-memfd,id=mem,size=1G,share=on \
+  -machine memory-backend=mem -chardev socket,id=fs,path=/path/to/fs.sock \
+  -device vhost-user-fs-pci,chardev=fs,tag=shared,x-notification=on
+
+Queue 0 is always the high-priority queue. If the guest accepts the feature,
+queue 1 carries backend-to-guest notifications and request queues start at 2.
+Otherwise requests start at queue 1. ``num-request-queues`` counts only
+request queues (one by default). The backend must use the guest-acknowledged
+feature bit, not its maximum queue count, to interpret queue 1.
+
+The property defaults to off and is not needed for existing daemons. Enabling
+it disables migration, even if the guest declines the feature. With the
+property on, closing the backend socket permanently retires the device.
+QEMU signals ``DEVICE_NEEDS_RESET`` to a running modern guest and refuses
+feature renegotiation after reset. A matching guest aborts the mount rather
+than allowing I/O to continue under locks a replacement daemon does not
+hold. Replace the device and mount a fresh session; reconnecting the socket
+alone is not recovery.
+
 vhost-user-device
 ^^^^^^^^^^^^^^^^^
 

@@ -18,6 +18,7 @@
 #include "qobject/qobject.h"
 #include "qobject/qjson.h"
 #include "hw/virtio/vhost-user.h"
+#include "hw/virtio/virtio-fs.h"
 
 #include "standard-headers/linux/virtio_ids.h"
 #include "standard-headers/linux/vhost_types.h"
@@ -355,6 +356,8 @@ static const qmp_virtio_feature_map_t virtio_scsi_feature_map[] = {
 /* virtio/vhost-user-fs features mapping */
 #ifdef CONFIG_VHOST_USER_FS
 static const qmp_virtio_feature_map_t virtio_fs_feature_map[] = {
+    FEATURE_ENTRY(VIRTIO_FS_F_NOTIFICATION,
+            "VIRTIO_FS_F_NOTIFICATION: Filesystem notification queue"),
     FEATURE_ENTRY(VHOST_F_LOG_ALL, \
             "VHOST_F_LOG_ALL: Logging write descriptors supported"),
     FEATURE_ENTRY(VHOST_USER_F_PROTOCOL_FEATURES, \

@@ -11,6 +11,9 @@
 #include "chardev/char-fe.h"
 #include "hw/virtio/virtio.h"
 
+/* SET_VRING_KICK/CALL/ERR encode the ring index in eight bits. */
+#define VHOST_USER_MAX_VRINGS 256
+
 enum VhostUserProtocolFeature {
     VHOST_USER_PROTOCOL_F_MQ = 0,
     VHOST_USER_PROTOCOL_F_LOG_SHMFD = 1,
@@ -68,6 +71,9 @@ typedef struct VhostUserState {
     GPtrArray *notifiers;
     int memory_slots;
     bool supports_config;
+    /* Check the negotiated backend capabilities before sending vring fds. */
+    bool (*validate_backend)(struct vhost_dev *dev, uint64_t features,
+                             Error **errp);
 } VhostUserState;
 
 /**

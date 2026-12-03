@@ -28,6 +28,7 @@ typedef struct {
     char *tag;
     uint16_t num_request_queues;
     uint16_t queue_size;
+    bool notification;
 } VHostUserFSConf;
 
 struct VHostUserFS {
@@ -37,8 +38,9 @@ struct VHostUserFS {
     struct vhost_virtqueue *vhost_vqs;
     struct vhost_dev vhost_dev;
     VhostUserState vhost_user;
-    VirtQueue **req_vqs;
-    VirtQueue *hiprio_vq;
+    Error *migration_blocker;
+    QEMUBH *backend_lost_bh;
+    bool backend_lost;
     int32_t bootindex;
 
     /*< public >*/

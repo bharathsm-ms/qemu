@@ -31,6 +31,7 @@
 
 #include "standard-headers/linux/vhost_types.h"
 #include "standard-headers/linux/virtio_ids.h"
+#include "hw/virtio/virtio-fs.h"
 #include "standard-headers/linux/virtio_net.h"
 #include "standard-headers/linux/virtio_gpio.h"
 #include "standard-headers/linux/virtio_scmi.h"
@@ -149,6 +150,7 @@ enum {
     VHOST_USER_NET,
     VHOST_USER_GPIO,
     VHOST_USER_SCMI,
+    VHOST_USER_FS,
 };
 
 typedef struct TestServer {
@@ -167,6 +169,8 @@ typedef struct TestServer {
     GCond data_cond;
     int log_fd;
     uint64_t rings;
+    uint64_t acked_features;
+    uint64_t enabled_rings;
     bool test_fail;
     int test_flags;
     int queues;
@@ -383,6 +387,7 @@ static void chr_read(void *opaque, const uint8_t *buf, int size)
         break;
 
     case VHOST_USER_SET_FEATURES:
+        s->acked_features = msg.payload.u64;
         if (s->vu_ops->set_features) {
             s->vu_ops->set_features(s, chr, &msg);
         }
@@ -505,11 +510,16 @@ static void chr_read(void *opaque, const uint8_t *buf, int size)
         break;
 
     case VHOST_USER_SET_VRING_ENABLE:
-        /*
-         * Another case we ignore as we don't need to respond. With a
-         * fully functioning vhost-user we would enable/disable the
-         * vring monitoring.
-         */
+        if (s->vu_ops->type == VHOST_USER_FS) {
+            unsigned int idx = msg.payload.state.index;
+
+            g_assert_cmpuint(idx, <, s->queues);
+            if (msg.payload.state.num) {
+                s->enabled_rings |= 1ULL << idx;
+            } else {
+                s->enabled_rings &= ~(1ULL << idx);
+            }
+        }
         qos_printf("set_vring(%d)=%s\n", msg.payload.state.index,
                    msg.payload.state.num ? "enabled" : "disabled");
         break;
@@ -1228,3 +1238,137 @@ static void register_vhost_scmi_test(void)
                  "vhost-user-scmi", test_read_guest_mem, &opts);
 }
 libqos_init(register_vhost_scmi_test);
+
+static uint64_t vu_fs_get_features(TestServer *s)
+{
+    return 1ULL << VIRTIO_F_VERSION_1 | 1ULL << VHOST_USER_F_PROTOCOL_FEATURES |
+           (s->queues == 3 ? 1ULL << VIRTIO_FS_F_NOTIFICATION : 0);
+}
+
+static struct vhost_user_ops vu_fs_ops = {
+    .type = VHOST_USER_FS,
+    .append_opts = append_vhost_gpio_opts,
+    .get_features = vu_fs_get_features,
+    .get_protocol_features = vu_scmi_get_protocol_features,
+};
+
+static void *vu_fs_setup(GString *cmd_line, void *arg)
+{
+    TestServer *s = vhost_user_test_setup(cmd_line, &vu_fs_ops);
+
+    s->queues = GPOINTER_TO_UINT(arg);
+    return s;
+}
+
+static void *vu_fs_create(void *bus, QGuestAllocator *alloc, void *addr)
+{
+    return virtio_pci_new(bus, addr);
+}
+
+static void vu_fs_negotiate(QVirtioDevice *vdev, TestServer *s,
+                            QGuestAllocator *alloc, bool notification,
+                            bool lose_backend)
+{
+    QVirtQueue *vqs[3];
+    unsigned int nvqs = 2 + notification;
+    uint64_t features = 1ULL << VIRTIO_F_VERSION_1;
+
+    if (notification) {
+        features |= 1ULL << VIRTIO_FS_F_NOTIFICATION;
+    }
+    qvirtio_start_device(vdev);
+    qvirtio_set_features(vdev, features);
+    g_assert_cmpuint(qvirtio_config_readl(vdev,
+                     offsetof(struct virtio_fs_config, num_request_queues)),
+                     ==, 1);
+    if (notification) {
+        g_assert_cmpuint(qvirtio_config_readl(vdev,
+                             offsetof(VirtIOFSConfig, notify_buf_size)),
+                         ==, 32);
+    }
+    vdev->bus->queue_select(vdev, nvqs);
+    g_assert_cmpuint(vdev->bus->get_queue_size(vdev), ==, 0);
+    for (unsigned int i = 0; i < nvqs; i++) {
+        vqs[i] = qvirtqueue_setup(vdev, alloc, i);
+    }
+    qvirtio_set_driver_ok(vdev);
+    wait_for_rings_started(s, nvqs);
+    g_mutex_lock(&s->data_mutex);
+    g_assert_cmphex(s->acked_features, ==,
+                    features | (1ULL << VHOST_USER_F_PROTOCOL_FEATURES));
+    g_assert_cmphex(s->rings, ==, (1ULL << nvqs) - 1);
+    g_assert_cmphex(s->enabled_rings, ==, s->rings);
+    g_mutex_unlock(&s->data_mutex);
+    if (lose_backend) {
+        gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+        g_main_context_invoke(s->context, reconnect_cb, s);
+        while (!(vdev->bus->get_status(vdev) & VIRTIO_CONFIG_S_NEEDS_RESET)) {
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+            g_usleep(1000);
+        }
+    }
+    qvirtio_reset(vdev);
+    for (unsigned int i = 0; i < nvqs; i++) {
+        qvirtqueue_cleanup(vdev->bus, vqs[i], alloc);
+    }
+}
+
+static void test_vu_fs_default(void *obj, void *arg, QGuestAllocator *alloc)
+{
+    QVirtioPCIDevice *pci = obj;
+
+    g_assert_false(qvirtio_get_features(&pci->vdev) &
+                   (1ULL << VIRTIO_FS_F_NOTIFICATION));
+    vu_fs_negotiate(&pci->vdev, arg, alloc, false, false);
+}
+
+static void test_vu_fs_notification(void *obj, void *arg,
+                                    QGuestAllocator *alloc)
+{
+    QVirtioPCIDevice *pci = obj;
+
+    g_assert_true(qvirtio_get_features(&pci->vdev) &
+                  (1ULL << VIRTIO_FS_F_NOTIFICATION));
+    vu_fs_negotiate(&pci->vdev, arg, alloc, true, false);
+    vu_fs_negotiate(&pci->vdev, arg, alloc, false, false);
+    vu_fs_negotiate(&pci->vdev, arg, alloc, true, false);
+}
+
+static void test_vu_fs_backend_loss(void *obj, void *arg, QGuestAllocator *alloc)
+{
+    QVirtioPCIDevice *pci = obj;
+    QVirtioDevice *vdev = &pci->vdev;
+
+    vu_fs_negotiate(vdev, arg, alloc, true, true);
+    qvirtio_start_device(vdev);
+    vdev->bus->set_features(vdev, 1ULL << VIRTIO_F_VERSION_1);
+    vdev->bus->set_status(vdev, vdev->bus->get_status(vdev) |
+                          VIRTIO_CONFIG_S_FEATURES_OK);
+    g_assert_false(vdev->bus->get_status(vdev) & VIRTIO_CONFIG_S_FEATURES_OK);
+}
+
+static void register_vhost_fs_test(void)
+{
+    QOSGraphEdgeOptions edge = {
+        .extra_device_opts = "addr=04.0,chardev=chr-vhost-user-test,tag=test",
+    };
+    QOSGraphTestOptions opts = {
+        .arg = GUINT_TO_POINTER(2),
+        .before = vu_fs_setup,
+        .subprocess = true,
+    };
+
+    add_qpci_address(&edge, &(QPCIAddress) { .devfn = QPCI_DEVFN(4, 0) });
+    qos_node_create_driver("vhost-user-fs-pci", vu_fs_create);
+    qos_node_consumes("vhost-user-fs-pci", "pci-bus", &edge);
+    qos_add_test("legacy", "vhost-user-fs-pci", test_vu_fs_default, &opts);
+    opts.arg = GUINT_TO_POINTER(3);
+    qos_add_test("default", "vhost-user-fs-pci", test_vu_fs_default, &opts);
+    opts.edge.extra_device_opts = "x-notification=on";
+    qos_add_test("notification", "vhost-user-fs-pci", test_vu_fs_notification,
+                 &opts);
+    qos_add_test("backend-loss", "vhost-user-fs-pci", test_vu_fs_backend_loss,
+                 &opts);
+}
+libqos_init(register_vhost_fs_test);

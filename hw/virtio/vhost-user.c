@@ -209,7 +209,7 @@ typedef struct VhostUserTransferDeviceState {
 } VhostUserTransferDeviceState;
 
 typedef union {
-#define VHOST_USER_VRING_IDX_MASK   (0xff)
+#define VHOST_USER_VRING_IDX_MASK   (VHOST_USER_MAX_VRINGS - 1)
 #define VHOST_USER_VRING_NOFD_MASK  (0x1 << 8)
         uint64_t u64;
         struct vhost_vring_state state;
@@ -2271,6 +2271,10 @@ static int vhost_user_backend_init(struct vhost_dev *dev, void *opaque,
 
             u->user->memory_slots = MIN(ram_slots, VHOST_USER_MAX_RAM_SLOTS);
         }
+    }
+
+    if (vus->validate_backend && !vus->validate_backend(dev, features, errp)) {
+        return -EINVAL;
     }
 
     if (dev->migration_blocker == NULL &&
